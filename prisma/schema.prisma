@@ -302,3 +302,10 @@ model ReplyTemplateVariant {
 
   @@index([templateId])
 }
+
+// Single row, updated every time the sender (worker/index.ts) completes a
+// round, so the web app can say whether anything is able to send right now.
+model SenderHeartbeat {
+  id         Int      @id @default(1)
+  lastSeenAt DateTime
+}

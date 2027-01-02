@@ -90,14 +90,25 @@ export class GoogleMailboxConnector implements MailboxConnector {
       userId: "me",
       requestBody: { raw: await this.buildRawMessage(email) },
     });
-    const full = await this.gmail.users.messages.get({
-      userId: "me",
-      id: res.data.id!,
-      format: "metadata",
-      metadataHeaders: ["Message-ID"],
-    });
-    const messageIdHeader = full.data.payload?.headers?.find((h) => h.name === "Message-ID");
-    return { rfc822MessageId: messageIdHeader?.value ?? res.data.id! };
+    // The email is out. We still need its Message-ID to recognise replies to
+    // it, but failing to read that back must not look like a failed send.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const full = await this.gmail.users.messages.get({
+          userId: "me",
+          id: res.data.id!,
+          format: "metadata",
+          metadataHeaders: ["Message-ID"],
+        });
+        // Gmail spells it "Message-Id" on mail sent through the API.
+        const header = full.data.payload?.headers?.find((h) => h.name?.toLowerCase() === "message-id");
+        if (header?.value) return { rfc822MessageId: header.value };
+      } catch {
+        // retry below
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    }
+    return { rfc822MessageId: res.data.id! };
   }
 
   private async toFetchedMessage(id: string): Promise<FetchedMessage | null> {
@@ -111,13 +122,15 @@ export class GoogleMailboxConnector implements MailboxConnector {
 
     let html: string | undefined;
     let text: string | undefined;
-    const parts = full.data.payload?.parts ?? (full.data.payload ? [full.data.payload] : []);
-    for (const part of parts) {
+    // Bodies can sit several levels deep (e.g. alternative inside mixed).
+    const queue = full.data.payload ? [full.data.payload] : [];
+    for (let part = queue.shift(); part; part = queue.shift()) {
+      queue.push(...(part.parts ?? []));
       const data = part.body?.data;
-      if (!data) continue;
+      if (!data || part.filename) continue;
       const decoded = Buffer.from(data, "base64").toString("utf8");
-      if (part.mimeType === "text/html") html = decoded;
-      if (part.mimeType === "text/plain") text = decoded;
+      if (part.mimeType === "text/html") html ??= decoded;
+      if (part.mimeType === "text/plain") text ??= decoded;
     }
 
     return {
@@ -136,12 +149,20 @@ export class GoogleMailboxConnector implements MailboxConnector {
 
   async fetchRecent(sinceDate: Date): Promise<FetchedMessage[]> {
     const afterEpochSeconds = Math.floor(sinceDate.getTime() / 1000);
-    const list = await this.gmail.users.messages.list({
-      userId: "me",
-      q: `after:${afterEpochSeconds} (in:inbox OR in:spam)`,
-      maxResults: 50,
-    });
-    const ids = (list.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+    const ids: string[] = [];
+    let pageToken: string | undefined;
+    do {
+      const list = await this.gmail.users.messages.list({
+        userId: "me",
+        // "in:inbox" alone would miss replies that were archived or filtered.
+        q: `after:${afterEpochSeconds} -in:sent -in:drafts -in:chats -in:trash`,
+        includeSpamTrash: true,
+        maxResults: 100,
+        pageToken,
+      });
+      ids.push(...(list.data.messages ?? []).map((m) => m.id!).filter(Boolean));
+      pageToken = list.data.nextPageToken ?? undefined;
+    } while (pageToken && ids.length < 1000);
     const out: FetchedMessage[] = [];
     for (const id of ids) {
       const msg = await this.toFetchedMessage(id);

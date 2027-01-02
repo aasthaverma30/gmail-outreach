@@ -16,12 +16,20 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ mess
     return NextResponse.json({ error: "invalid redirect target" }, { status: 400 });
   }
 
-  await prisma.message
-    .update({
-      where: { id: messageId },
-      data: { clickedAt: new Date(), status: "CLICKED" },
-    })
-    .catch(() => {}); // message may not exist if the id was tampered with — still redirect
+  // A click proves the email was opened even if the recipient's client blocked
+  // the pixel. The id may not exist if it was tampered with — still redirect.
+  try {
+    const now = new Date();
+    const message = await prisma.message.findUnique({ where: { id: messageId } });
+    if (message) {
+      await prisma.message.update({
+        where: { id: messageId },
+        data: { clickedAt: message.clickedAt ?? now, openedAt: message.openedAt ?? now, status: "CLICKED" },
+      });
+    }
+  } catch {
+    // tracking must never break the recipient's link
+  }
 
   return NextResponse.redirect(destination);
 }

@@ -36,6 +36,17 @@ async function sentInLastHour(mailboxId: string, now: Date): Promise<number> {
   });
 }
 
+/** How many more emails this campaign may send today under its own daily limit. */
+export async function remainingCampaignLimit(
+  campaign: { id: string; dailyLimit: number },
+  today = todayUtcMidnight()
+): Promise<number> {
+  const sentToday = await prisma.message.count({
+    where: { campaignLead: { campaignId: campaign.id }, direction: "OUTBOUND", sentAt: { gte: today } },
+  });
+  return Math.max(0, campaign.dailyLimit - sentToday);
+}
+
 /**
  * Pick which of a campaign's assigned, sending-enabled mailboxes should send
  * the next message: least-recently-used among those with remaining capacity

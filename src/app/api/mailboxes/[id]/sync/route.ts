@@ -2,9 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { subDays } from "date-fns";
 import { pollMailboxInbox } from "@/server/unibox/poll";
 
-/** Pulls new mail for one mailbox right now, synchronously — no Redis/BullMQ
- * involved. Lets the Unibox populate even while the background worker's
- * repeatable inbox-poll jobs are blocked (e.g. a maxed-out Redis quota).
+/** Pulls new mail for one mailbox right now, synchronously. Lets
+ * the Unibox populate even while the sender isn't running.
  * Looks back 30 days (vs. the 6h window of the repeatable poll) since this is
  * typically the first import for a freshly-connected mailbox. */
 export async function POST(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {

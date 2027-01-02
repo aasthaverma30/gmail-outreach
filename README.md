@@ -19,13 +19,13 @@ campaigns + inbox.
   get flagged
 - **Open/click tracking** — per-email tracking pixel + link rewriting
 - **Unified inbox** — replies land in one place, threaded, with reply-from-inbox
-- **Background worker** — all sending, tracking, and inbox polling runs as a separate BullMQ
-  worker process so the web app itself stays fast
+- **Background worker** — all sending, tracking, and inbox polling runs as a separate
+  process so the web app itself stays fast
 
 ## Architecture
 
-Next.js 16 (App Router) web app + a separate BullMQ worker process, sharing one Postgres
-database (Prisma) and one Redis instance (queues). Both processes need to be running — the
+Next.js 16 (App Router) web app + a separate sender process, sharing one Postgres
+database (Prisma). Both processes need to be running — the
 worker is what actually sends mail and polls inboxes; the web app alone will not send
 anything.
 
@@ -34,7 +34,6 @@ anything.
 1. `npm install`
 2. Copy `.env.example` to `.env` and fill in:
    - `DATABASE_URL` — a Postgres connection string (e.g. a free [Neon](https://neon.tech) project)
-   - `REDIS_URL` — a Redis connection string (e.g. a free [Upstash](https://upstash.com) database)
    - `MASTER_ENCRYPTION_KEY` — generate with
      `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`
    - `AUTH_SECRET` — any long random string
@@ -67,10 +66,15 @@ sending. Replies show up in **Unibox**.
 ## Deploying
 
 `npm run build` runs `prisma generate && prisma migrate deploy && next build` — point it at a
-production `DATABASE_URL`/`REDIS_URL` and it's ready for Vercel (web app) or any Node host. The
+production `DATABASE_URL` and it's ready for Vercel (web app) or any Node host. The
 worker (`npm run worker`) needs to run as its own always-on process — Vercel's serverless
-functions can't host it, so it belongs on a host with a persistent process (Render, Railway, a
-VM, etc).
+functions can't host it. On Windows, double-click `start-sender.cmd` to run it on your own PC:
+emails go out while that window is open and the PC is awake and online.
+
+**Google sign-in expiry:** while the Google Cloud app's publishing status is "Testing", Google
+expires every Gmail connection after 7 days and sending stops. Set it to "In production", then
+connect the Gmail account again. To connect from the deployed site, add
+`https://<your-site>/api/mailboxes/google/callback` as an authorized redirect URI.
 
 ## Security notes
 

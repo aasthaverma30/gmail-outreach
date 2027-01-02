@@ -1,12 +1,9 @@
 import { prisma } from "@/server/db";
 import Link from "next/link";
+import { emptyCampaignStats, getCampaignStats, pct } from "@/server/reports";
+import { SenderStatus } from "../SenderStatus";
 
 export const dynamic = "force-dynamic";
-
-function pct(numerator: number, denominator: number): string {
-  if (denominator === 0) return "—";
-  return `${Math.round((numerator / denominator) * 100)}%`;
-}
 
 function Stat({ label, value, sub }: { label: string; value: string | number; sub?: string }) {
   return (
@@ -24,36 +21,18 @@ export default async function ReportsPage() {
     prisma.mailboxAccount.findMany({ orderBy: { email: "asc" } }),
   ]);
 
-  // Overall, across every campaign.
-  const totalSent = await prisma.message.count({ where: { direction: "OUTBOUND", sentAt: { not: null } } });
-  const totalOpened = await prisma.message.count({ where: { direction: "OUTBOUND", openedAt: { not: null } } });
-  const totalClicked = await prisma.message.count({ where: { direction: "OUTBOUND", clickedAt: { not: null } } });
-  const totalLeads = await prisma.campaignLead.count();
-  const totalReplied = await prisma.campaignLead.count({ where: { status: "REPLIED" } });
-
-  // Per campaign (N+1 is fine at this scale — an internal tool with a handful of campaigns).
-  const perCampaign = await Promise.all(
-    campaigns.map(async (c) => {
-      const sent = await prisma.message.count({
-        where: { campaignLead: { campaignId: c.id }, direction: "OUTBOUND", sentAt: { not: null } },
-      });
-      const opened = await prisma.message.count({
-        where: { campaignLead: { campaignId: c.id }, direction: "OUTBOUND", openedAt: { not: null } },
-      });
-      const clicked = await prisma.message.count({
-        where: { campaignLead: { campaignId: c.id }, direction: "OUTBOUND", clickedAt: { not: null } },
-      });
-      const leads = await prisma.campaignLead.count({ where: { campaignId: c.id } });
-      const replied = await prisma.campaignLead.count({ where: { campaignId: c.id, status: "REPLIED" } });
-      return { campaign: c, sent, opened, clicked, leads, replied };
-    })
-  );
+  const stats = await getCampaignStats();
+  const perCampaign = campaigns.map((campaign) => ({ campaign, ...(stats.get(campaign.id) ?? emptyCampaignStats()) }));
+  const total = emptyCampaignStats();
+  for (const row of stats.values()) {
+    for (const key of Object.keys(total) as (keyof typeof total)[]) total[key] += row[key];
+  }
 
   // Per mailbox (useful for spotting a mailbox that's quietly underperforming).
   const [sentByMailbox, openedByMailbox, clickedByMailbox] = await Promise.all([
     prisma.message.groupBy({ by: ["mailboxId"], where: { direction: "OUTBOUND", sentAt: { not: null } }, _count: true }),
-    prisma.message.groupBy({ by: ["mailboxId"], where: { direction: "OUTBOUND", openedAt: { not: null } }, _count: true }),
-    prisma.message.groupBy({ by: ["mailboxId"], where: { direction: "OUTBOUND", clickedAt: { not: null } }, _count: true }),
+    prisma.message.groupBy({ by: ["mailboxId"], where: { direction: "OUTBOUND", sentAt: { not: null }, openedAt: { not: null } }, _count: true }),
+    prisma.message.groupBy({ by: ["mailboxId"], where: { direction: "OUTBOUND", sentAt: { not: null }, clickedAt: { not: null } }, _count: true }),
   ]);
   const sentMap = Object.fromEntries(sentByMailbox.map((r) => [r.mailboxId, r._count]));
   const openedMap = Object.fromEntries(openedByMailbox.map((r) => [r.mailboxId, r._count]));
@@ -63,15 +42,16 @@ export default async function ReportsPage() {
     <div className="space-y-8 p-6">
       <div>
         <h1 className="text-lg font-semibold text-zinc-100">Reports</h1>
-        <p className="text-sm text-zinc-500">Open rate, click rate and reply rate across every campaign, computed live from tracked sends.</p>
+        <p className="text-sm text-zinc-500">Open, click, reply and bounce rates across every campaign. Opens are estimates: some mail apps block or pre-load images.</p>
       </div>
+      <SenderStatus />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label="Sent" value={totalSent} />
-        <Stat label="Open rate" value={pct(totalOpened, totalSent)} sub={`${totalOpened} opened`} />
-        <Stat label="Click rate" value={pct(totalClicked, totalSent)} sub={`${totalClicked} clicked`} />
-        <Stat label="Reply rate" value={pct(totalReplied, totalLeads)} sub={`${totalReplied} of ${totalLeads} leads`} />
-        <Stat label="Bounce rate" value="Not tracked yet" sub="No bounce detection wired up" />
+        <Stat label="Sent" value={total.sent} sub={total.failed > 0 ? `${total.failed} failed attempts` : undefined} />
+        <Stat label="Open rate" value={pct(total.opened, total.sent)} sub={`${total.opened} opened`} />
+        <Stat label="Click rate" value={pct(total.clicked, total.sent)} sub={`${total.clicked} clicked`} />
+        <Stat label="Reply rate" value={pct(total.replied, total.contacted)} sub={`${total.replied} of ${total.contacted} people emailed`} />
+        <Stat label="Bounce rate" value={pct(total.bounced, total.sent)} sub={`${total.bounced} bounced`} />
         <Stat label="Active campaigns" value={campaigns.filter((c) => c.status === "ACTIVE").length} sub={`${campaigns.length} total`} />
       </div>
 
@@ -88,10 +68,11 @@ export default async function ReportsPage() {
                 <th className="px-3 py-2 font-medium">Click rate</th>
                 <th className="px-3 py-2 font-medium">Reply rate</th>
                 <th className="px-3 py-2 font-medium">Bounce rate</th>
+                <th className="px-3 py-2 font-medium">Failed</th>
               </tr>
             </thead>
             <tbody>
-              {perCampaign.map(({ campaign, sent, opened, clicked, leads, replied }) => (
+              {perCampaign.map(({ campaign, sent, opened, clicked, contacted, replied, bounced, failed }) => (
                 <tr key={campaign.id} className="border-t border-zinc-800">
                   <td className="px-3 py-2">
                     <Link href={`/campaigns/${campaign.id}`} className="text-indigo-400 hover:underline">
@@ -102,13 +83,14 @@ export default async function ReportsPage() {
                   <td className="px-3 py-2 text-zinc-300">{sent}</td>
                   <td className="px-3 py-2 text-zinc-300">{pct(opened, sent)}</td>
                   <td className="px-3 py-2 text-zinc-300">{pct(clicked, sent)}</td>
-                  <td className="px-3 py-2 text-zinc-300">{pct(replied, leads)}</td>
-                  <td className="px-3 py-2 text-zinc-600">—</td>
+                  <td className="px-3 py-2 text-zinc-300">{pct(replied, contacted)}</td>
+                  <td className="px-3 py-2 text-zinc-300">{pct(bounced, sent)}</td>
+                  <td className={`px-3 py-2 ${failed > 0 ? "text-red-400" : "text-zinc-300"}`}>{failed}</td>
                 </tr>
               ))}
               {perCampaign.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-3 py-4 text-center text-zinc-500">
+                  <td colSpan={8} className="px-3 py-4 text-center text-zinc-500">
                     No campaigns yet.
                   </td>
                 </tr>

@@ -8,6 +8,7 @@ const SESSION_COOKIE_NAME = "gmail_outreach_session";
 // callback from Google which arrives pre-session).
 const PUBLIC_PATHS = [
   "/login",
+  "/privacy",
   "/api/auth/login",
   "/api/t/",
   "/api/unsubscribe/",

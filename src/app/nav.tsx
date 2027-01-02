@@ -14,7 +14,7 @@ const LINKS = [
 export function Nav() {
   const pathname = usePathname();
   const router = useRouter();
-  if (pathname === "/login") return null;
+  if (pathname === "/login" || pathname === "/privacy") return null;
 
   return (
     <nav className="w-56 shrink-0 border-r border-zinc-800 bg-zinc-900 p-4 flex flex-col gap-1">

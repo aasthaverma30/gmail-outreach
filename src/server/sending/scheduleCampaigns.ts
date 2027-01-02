@@ -1,37 +1,45 @@
 import { prisma } from "../db";
-import { campaignSendQueue } from "../queue/queues";
 import { isWithinSendWindow } from "./rampSchedule";
+import { remainingCampaignLimit } from "./capacity";
+import { sendCampaignStep } from "./sendCampaignStep";
 
 /**
- * Repeatable job (every ~2 minutes, see worker/index.ts): find every
- * CampaignLead whose nextSendAt is due, for ACTIVE campaigns whose current
- * hour/day is inside the configured send window, and enqueue one
- * campaign-send job each. The actual send happens in sendCampaignStep,
- * invoked by the worker — this function only decides "what's due now".
+ * One sending round (every minute, see worker/index.ts): for each ACTIVE
+ * campaign inside its send window, send to the leads that are due — at most
+ * one per assigned Gmail account per round, since the per-account send
+ * interval allows no more, and never past the campaign's daily limit.
  */
-export async function scheduleDueCampaignSends(now: Date = new Date()): Promise<number> {
-  const dueLeads = await prisma.campaignLead.findMany({
-    where: {
-      nextSendAt: { lte: now },
-      status: { in: ["PENDING", "IN_PROGRESS"] },
-      campaign: {
-        status: "ACTIVE",
-        sendDays: { has: now.getUTCDay() },
-      },
+export async function sendDueCampaignEmails(now: Date = new Date()): Promise<number> {
+  const campaigns = await prisma.campaign.findMany({
+    where: { status: "ACTIVE", sendDays: { has: now.getUTCDay() }, steps: { some: {} } },
+    include: {
+      mailboxes: { where: { mailbox: { status: "ACTIVE", sendingEnabled: true } }, select: { id: true } },
     },
-    include: { campaign: true },
-    take: 500,
+    orderBy: { createdAt: "asc" },
   });
 
-  let enqueued = 0;
-  for (const lead of dueLeads) {
-    if (!isWithinSendWindow(lead.campaign, now)) continue;
-    await campaignSendQueue.add(
-      "send-step",
-      { campaignLeadId: lead.id },
-      { jobId: `send-${lead.id}-${lead.currentStepOrder}`, removeOnComplete: true, removeOnFail: 100 }
-    );
-    enqueued += 1;
+  let sent = 0;
+  for (const campaign of campaigns) {
+    if (!isWithinSendWindow(campaign, now)) continue;
+    const take = Math.min(campaign.mailboxes.length, await remainingCampaignLimit(campaign));
+    if (take <= 0) continue;
+    const dueLeads = await prisma.campaignLead.findMany({
+      where: { campaignId: campaign.id, nextSendAt: { lte: now }, status: { in: ["PENDING", "IN_PROGRESS"] } },
+      orderBy: [{ nextSendAt: "asc" }, { id: "asc" }],
+      take,
+    });
+    for (const lead of dueLeads) {
+      if (await sendCampaignStep(lead.id)) sent += 1;
+    }
   }
-  return enqueued;
+  return sent;
+}
+
+/** Is there an active campaign inside its sending hours right now? */
+export async function isAnyCampaignSending(now: Date = new Date()): Promise<boolean> {
+  const campaigns = await prisma.campaign.findMany({
+    where: { status: "ACTIVE", sendDays: { has: now.getUTCDay() }, steps: { some: {} } },
+    select: { sendWindowStartHour: true, sendWindowEndHour: true },
+  });
+  return campaigns.some((campaign) => isWithinSendWindow(campaign, now));
 }

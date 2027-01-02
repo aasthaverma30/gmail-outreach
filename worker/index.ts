@@ -1,82 +1,61 @@
 /**
- * Standalone background-job process. Run with `npm run worker`, separate
- * from the Next.js app (`npm run dev` / `npm start`). Both talk to the same
- * Postgres + Redis, so you can scale the worker independently of the web app.
+ * The sender. Run with `npm run worker` (or start-sender.cmd on Windows),
+ * separate from the Next.js app. Nothing sends or polls without it.
  *
- * Responsibilities:
- *  - campaign-send: actually send one sequence step to one lead
- *  - campaign-scheduler (repeatable): find due sends, enqueue campaign-send jobs
- *  - inbox-poll (repeatable, per mailbox): pull new inbound mail into Unibox
+ * One plain loop, one thing at a time, straight from Postgres: each round
+ * reads replies first, then sends what is due. Everything it needs to know is
+ * in the database, so it can be stopped and restarted at any point.
  */
 import "dotenv/config";
-import { Worker, type Job } from "bullmq";
-import { getRedisConnection } from "../src/server/queue/connection";
-import { QUEUE_NAMES } from "../src/server/queue/queues";
 import { prisma } from "../src/server/db";
-import { sendCampaignStep } from "../src/server/sending/sendCampaignStep";
-import { scheduleDueCampaignSends } from "../src/server/sending/scheduleCampaigns";
+import { isAnyCampaignSending, sendDueCampaignEmails } from "../src/server/sending/scheduleCampaigns";
 import { pollMailboxInbox } from "../src/server/unibox/poll";
 
-const connection = getRedisConnection();
+const ROUND_MS = 60 * 1000;
+// With no campaign to send for, check rarely: constant queries would keep the
+// free database awake around the clock and use up its monthly allowance.
+const IDLE_ROUND_MS = 10 * 60 * 1000;
+const POLL_EVERY_MS = 5 * 60 * 1000;
 
-function log(workerName: string, msg: string) {
-  console.log(`[${new Date().toISOString()}] [${workerName}] ${msg}`);
+function log(area: string, msg: string) {
+  console.log(`[${new Date().toISOString()}] [${area}] ${msg}`);
 }
 
-// --- one-job-at-a-time workers -------------------------------------------
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-new Worker(
-  QUEUE_NAMES.campaignSend,
-  async (job: Job<{ campaignLeadId: string }>) => {
-    await sendCampaignStep(job.data.campaignLeadId);
-  },
-  { connection, concurrency: 5 }
-).on("failed", (job, err) => log("campaign-send", `job ${job?.id} failed: ${err.message}`));
+const lastPollAttempt = new Map<string, number>();
 
-new Worker(
-  QUEUE_NAMES.inboxPoll,
-  async (job: Job<{ mailboxId: string }>) => {
-    const count = await pollMailboxInbox(job.data.mailboxId);
-    if (count > 0) log("inbox-poll", `mailbox ${job.data.mailboxId}: imported ${count} message(s)`);
-  },
-  { connection, concurrency: 5 }
-).on("failed", (job, err) => log("inbox-poll", `job ${job?.id} failed: ${err.message}`));
-
-// --- repeatable schedulers --------------------------------------------------
-
-new Worker(
-  QUEUE_NAMES.campaignScheduler,
-  async () => {
-    const count = await scheduleDueCampaignSends();
-    if (count > 0) log("campaign-scheduler", `enqueued ${count} due send(s)`);
-  },
-  { connection }
-);
-
-// --- bootstrap repeatable job schedules + one inbox-poll trigger per mailbox ---
-
-async function registerRepeatableJobs() {
-  const { campaignSchedulerQueue, inboxPollQueue } = await import("../src/server/queue/queues");
-
-  await campaignSchedulerQueue.upsertJobScheduler("go-campaign-scheduler-tick", { every: 2 * 60 * 1000 }, { name: "tick" });
-
-  // One repeatable inbox-poll job per ACTIVE mailbox, every 5 minutes. Mailboxes
-  // added later won't get picked up until the worker restarts — fine for a
-  // personal tool; swap for a dynamic re-scan loop if that becomes annoying.
+async function pollInboxes(): Promise<void> {
   const mailboxes = await prisma.mailboxAccount.findMany({ where: { status: "ACTIVE" } });
   for (const mailbox of mailboxes) {
-    await inboxPollQueue.upsertJobScheduler(
-      `go-inbox-poll-${mailbox.id}`,
-      { every: 5 * 60 * 1000 },
-      { name: "poll", data: { mailboxId: mailbox.id } }
-    );
+    if (Date.now() - (lastPollAttempt.get(mailbox.id) ?? 0) < POLL_EVERY_MS) continue;
+    lastPollAttempt.set(mailbox.id, Date.now());
+    try {
+      const count = await pollMailboxInbox(mailbox.id);
+      if (count > 0) log("inbox", `${mailbox.email}: ${count} new message(s)`);
+    } catch (err) {
+      log("inbox", `${mailbox.email}: could not read inbox: ${message(err)}`);
+    }
   }
-  log("bootstrap", `registered repeatable jobs; polling ${mailboxes.length} active mailbox(es)`);
 }
 
-registerRepeatableJobs().catch((err) => {
-  console.error("Failed to register repeatable jobs:", err);
-  process.exit(1);
-});
+async function main() {
+  log("sender", "started");
+  for (;;) {
+    let wait = ROUND_MS;
+    try {
+      // Replies first, so nobody who already answered gets a follow-up.
+      await pollInboxes();
+      const sent = await sendDueCampaignEmails();
+      if (sent > 0) log("campaigns", `sent ${sent} email(s)`);
+      const lastSeenAt = new Date();
+      await prisma.senderHeartbeat.upsert({ where: { id: 1 }, create: { id: 1, lastSeenAt }, update: { lastSeenAt } });
+      if (!(await isAnyCampaignSending())) wait = IDLE_ROUND_MS;
+    } catch (err) {
+      log("sender", `round failed, trying again in a minute: ${message(err)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+}
 
-log("bootstrap", "worker process started");
+main();

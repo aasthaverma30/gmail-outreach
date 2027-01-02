@@ -20,7 +20,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     _count: true,
   });
   const messageStats = await prisma.message.aggregate({
-    where: { campaignLead: { campaignId: id }, direction: "OUTBOUND" },
+    where: { campaignLead: { campaignId: id }, direction: "OUTBOUND", sentAt: { not: null } },
     _count: { _all: true },
   });
   const opened = await prisma.message.count({
@@ -57,6 +57,22 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const parsed = updateSchema.safeParse(await req.json());
   if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
 
+  if (parsed.data.status === "ACTIVE") {
+    const current = await prisma.campaign.findUnique({
+      where: { id },
+      include: { _count: { select: { steps: true, mailboxes: true, campaignLeads: true } } },
+    });
+    if (!current) return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
+    const missing = [
+      current._count.steps === 0 && "an email (Editor tab)",
+      current._count.mailboxes === 0 && "a mailbox (Mailboxes tab)",
+      current._count.campaignLeads === 0 && "leads (Leads tab)",
+    ].filter(Boolean);
+    if (missing.length > 0) {
+      return NextResponse.json({ error: `This campaign can't start yet. Add ${missing.join(" and ")} first.` }, { status: 400 });
+    }
+  }
+
   const campaign = await prisma.campaign.update({ where: { id }, data: parsed.data });
 
   // Activating a campaign kicks every untouched lead's nextSendAt to "now",
@@ -70,4 +86,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   }
 
   return NextResponse.json({ campaign });
+}
+
+/** Steps, variants, mailbox links and campaign leads cascade; imported leads
+ * and Message rows survive (Message.campaignLeadId is set to null). */
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const { count } = await prisma.campaign.deleteMany({ where: { id } });
+  if (count === 0) return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
+  return NextResponse.json({ ok: true });
 }
